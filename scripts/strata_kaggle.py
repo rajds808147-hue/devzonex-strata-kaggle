@@ -25,16 +25,94 @@ STRATA_ROOT = Path("/root/.local/share/strata")
 STRATA_BIN = Path("/root/.local/bin/strata")
 CLOUDFLARED_BIN = Path("/root/.local/bin/cloudflared")
 
+#: The context the worker must report exactly. The gateway refuses a worker that
+#: reports anything else, so this is asserted rather than negotiated.
+CONTEXT_TARGET = 131072
+
+#: Public model id the gateway advertises; seeded into the Strata run config as an
+#: alias before the first launch so the engine serves this name.
+MODEL_ALIAS = "qwen3.8-27b"
+
+#: Secrets registered here are scrubbed from every line this module prints.
+_EXTRA_SECRETS: set[str] = set()
+
 
 def log(message: str) -> None:
     print("[DevZoneX Strata] " + message, flush=True)
+
+
+def register_secret(value: str | None) -> None:
+    """Remember a secret so no printed line can ever contain it. Never prints it."""
+    value = (value or "").strip()
+    if len(value) >= 8:
+        _EXTRA_SECRETS.add(value)
 
 
 def redact(text: str) -> str:
     text = re.sub(r"sk-strata-[A-Za-z0-9._~-]+", "sk-strata-<redacted>", text)
     text = re.sub(r"(?i)(authorization\s*:\s*bearer\s+)\S+", r"\1<redacted>", text)
     text = re.sub(r"(?i)(KAGGLE_API_TOKEN\s*=\s*)\S+", r"\1<redacted>", text)
+    text = re.sub(r"(?i)(api[_-]?key\s*[=:]\s*)\S+", r"\1<redacted>", text)
+    for secret in sorted(_EXTRA_SECRETS, key=len, reverse=True):
+        if secret in text:
+            text = text.replace(secret, "<redacted>")
     return text
+
+
+def load_secrets_env(path: Path) -> dict[str, str]:
+    """Read a mounted ``KEY=VALUE`` secrets file without printing any value.
+
+    Every value is registered for redaction first, so a later traceback or command
+    echo cannot leak it. Returns only the parsed mapping (callers must not print it).
+    """
+    values: dict[str, str] = {}
+    raw = Path(path).read_text(encoding="utf-8", errors="replace")
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip().strip('"').strip("'")
+        if not key:
+            continue
+        register_secret(value)
+        values[key] = value
+    log("Loaded " + str(len(values)) + " secret value(s) from " + str(Path(path).parent.name) +
+        " (values hidden).")
+    return values
+
+
+def find_input_file(slug: str, name: str) -> Path | None:
+    """Locate ``name`` inside an attached private dataset named ``slug``."""
+    roots = [INPUT_ROOT / slug, Path("/kaggle/input") / slug]
+    if INPUT_ROOT.exists():
+        roots += [p for p in INPUT_ROOT.rglob(slug) if p.is_dir()]
+    if Path("/kaggle/input").exists():
+        roots += [p for p in Path("/kaggle/input").rglob(slug) if p.is_dir()]
+    for root in roots:
+        candidate = root / name
+        if candidate.is_file():
+            return candidate
+    if Path("/kaggle/input").exists():
+        for candidate in Path("/kaggle/input").rglob(name):
+            if candidate.parent.name == slug:
+                return candidate
+    return None
+
+
+def find_input_dir(slug: str) -> Path | None:
+    """Locate an attached private dataset folder by its slug."""
+    roots = [INPUT_ROOT / slug, Path("/kaggle/input") / slug]
+    for root in roots:
+        if root.is_dir():
+            return root
+    for base in (INPUT_ROOT, Path("/kaggle/input")):
+        if not base.exists():
+            continue
+        for candidate in base.rglob(slug):
+            if candidate.is_dir():
+                return candidate
+    return None
 
 
 def run_command(command: list[str], *, check: bool = True, timeout: int | None = None,
@@ -468,16 +546,21 @@ def restore_runtime_cache(owner: str, slug: str) -> bool:
     return True
 
 
-def install_strata_if_missing() -> None:
+def install_strata_if_missing(version: str | None = None) -> None:
+    """Install Strata if absent. ``version`` pins the release tag (e.g. "v0.2.33").
+
+    Pinning keeps the engine/control pair reproducible; the feed the pinned
+    installer reads still supplies the engine component.
+    """
     os.environ["PATH"] = "/root/.local/bin:" + os.environ.get("PATH", "")
     if shutil.which("strata"):
         run_command(["strata", "--version"], timeout=60)
         return
     installer = Path("/tmp/strata-install.sh")
-    run_command(["curl", "-fsSL",
-                 "https://github.com/Niko1221/Strata/releases/latest/download/install.sh",
-                 "-o", str(installer)], timeout=180)
-    run_command(["sh", str(installer)], timeout=900)
+    url = ("https://github.com/Niko1221/Strata/releases/download/" + version + "/install.sh"
+           if version else "https://github.com/Niko1221/Strata/releases/latest/download/install.sh")
+    run_command(["curl", "-fsSL", url, "-o", str(installer)], timeout=180)
+    run_command(["sh", str(installer)], timeout=1200)
     os.environ["PATH"] = "/root/.local/bin:" + os.environ.get("PATH", "")
     if not shutil.which("strata"):
         raise RuntimeError("Strata installer completed but the command is not on PATH.")
@@ -704,40 +787,216 @@ def _cached_model_path(data_dir: Path, family: str, variant: str) -> Path | None
 
 def _model_source_args(data_dir: Path, family: str, variant: str) -> list[str]:
     cached = _cached_model_path(data_dir, family, variant)
+    args = ["--data-dir", str(data_dir)]
     if cached:
         log("Using local model files at " + str(cached) + " (avoiding a new model download).")
-        return ["--model-path", str(cached)]
-    return ["--data-dir", str(data_dir)]
+        args += ["--model-path", str(cached)]
+    return args
+
+
+#: Official shard file names Strata's setup insists on for the gyro family, keyed
+#: by the launch model name. A differently named build (abliterated, custom quant)
+#: must be reachable under the official name of the size it replaces.
+OFFICIAL_GYRO_FILENAMES = {
+    "gyro-s": "Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf",
+    "gyro-m": "Qwen3.8-Flash-Next-Gyro-M-TQ2_0.gguf",
+    "gyro-l": "Qwen3.8-Flash-Next-Gyro-L-TQ3_0.gguf",
+}
+
+
+def official_filename_for(family: str, variant: str) -> str:
+    """The shard name Strata's setup looks for, from its own published table."""
+    key = (variant or "").strip().lower()
+    if family == "gyro" and key in OFFICIAL_GYRO_FILENAMES:
+        return OFFICIAL_GYRO_FILENAMES[key]
+    raise ValueError("No published shard name known for " + str(family) + "/" + str(variant) +
+                     "; pass official_name explicitly.")
+
+
+def ensure_official_filename_symlink(model_dir: Path,
+                                     official_name: str = "Qwen3.8-Flash-Next-Gyro-S-TQ1_0.gguf") -> Path:
+    """Make the official shard name resolve to the real (e.g. abliterated) file.
+
+    Strata's ``check_shards`` requires the published file name in the folder, so a
+    custom build named otherwise fails setup with exit 1. A relative symlink keeps
+    the folder self-contained and adds no bytes; the real file is untouched.
+    """
+    model_dir = Path(model_dir)
+    target = model_dir / official_name
+    real = [p for p in sorted(model_dir.glob("*.gguf"))
+            if p.is_file() and not p.is_symlink() and not p.name.endswith(".part")]
+    if not real:
+        raise RuntimeError("No GGUF file found in " + str(model_dir))
+    if target.is_symlink():
+        if target.exists() and target.resolve() in {p.resolve() for p in real}:
+            log("Official shard name already linked to " + target.resolve().name + ".")
+            return target
+        target.unlink()
+    elif target.is_file():
+        log("Official shard name is a real file here; leaving it as it is.")
+        return target
+    source = max(real, key=lambda p: p.stat().st_size)
+    target.symlink_to(source.name)
+    log("Linked official shard name " + official_name + " -> " + source.name + " (no extra bytes).")
+    return target
+
+
+def install_dir() -> Path:
+    """Where Strata keeps run configs: STRATA_INSTALL_DIR when set, else discovery's default."""
+    explicit = os.environ.get("STRATA_INSTALL_DIR")
+    if explicit:
+        return Path(explicit).expanduser()
+    return STRATA_ROOT / "install"
+
+
+def run_config_path(family: str, variant: str, root: Path | None = None) -> Path:
+    return (Path(root) if root else install_dir()) / f"strata-{family}-{variant}.json".lower()
+
+
+def seed_run_config_aliases(family: str, variant: str, aliases: list[str] | None = None,
+                            root: Path | None = None) -> Path:
+    """Pre-seed the run config's public aliases before the first launch.
+
+    ``aliases`` is not one of the keys setup writes, so ``carry_over`` keeps the
+    value when setup creates or rewrites the config. The server applies aliases
+    only at start, so this must happen before the first launch.
+    """
+    aliases = list(aliases or [MODEL_ALIAS])
+    path = run_config_path(family, variant, root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    existing = data.get("aliases") if isinstance(data.get("aliases"), list) else []
+    merged = [a for a in dict.fromkeys([*existing, *aliases]) if isinstance(a, str) and a]
+    if data.get("aliases") == merged:
+        log("Run config already advertises alias(es): " + ", ".join(merged) + ".")
+        return path
+    data["aliases"] = merged
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    log("Seeded " + path.name + " with alias(es): " + ", ".join(merged) + ".")
+    return path
+
+
+def _source_identity(path: Path, chunk: int = 1 << 20) -> dict[str, Any]:
+    """Cheap identity of a large file: size plus a digest of its first and last MiB."""
+    path = Path(path)
+    size = path.stat().st_size
+    digest = hashlib.sha256(str(size).encode("ascii"))
+    with path.open("rb") as handle:
+        digest.update(handle.read(chunk))
+        if size > 2 * chunk:
+            handle.seek(size - chunk)
+            digest.update(handle.read(chunk))
+    return {"size": size, "digest": digest.hexdigest()}
+
+
+def ensure_pack_matches_source(data_dir: Path, family: str, variant: str, model_dir: Path) -> bool:
+    """Drop a prepared pack that was built from a different GGUF.
+
+    Switching between the aligned and the abliterated build of the same size leaves
+    a pack (``native_experts.txt``/``experts.bin``) that was made from the other
+    file. Strata reuses a pack whenever it exists, so it must be removed explicitly.
+    Returns True when a pack was removed.
+    """
+    pack = Path(data_dir) / "packs" / (family + "-" + variant).lower()
+    marker = pack / ".strata-source.json"
+    real = [p for p in Path(model_dir).glob("*.gguf") if p.is_file() and not p.is_symlink()]
+    if not pack.exists() or not real:
+        return False
+    source = max(real, key=lambda p: p.stat().st_size)
+    identity = _source_identity(source)
+    previous: dict[str, Any] = {}
+    if marker.is_file():
+        try:
+            previous = json.loads(marker.read_text(encoding="utf-8"))
+        except Exception:
+            previous = {}
+    if previous == identity:
+        log("Prepared pack matches the model file; keeping it.")
+        return False
+    if not previous:
+        log("Prepared pack has no source marker; it may come from another build. "
+            "Removing it so Strata prepares the current file.")
+    else:
+        log("Prepared pack was built from a different model file; removing it.")
+    shutil.rmtree(pack, ignore_errors=True)
+    return True
+
+
+def record_pack_source(data_dir: Path, family: str, variant: str, model_dir: Path) -> None:
+    """Stamp the pack with the identity of the GGUF it was prepared from."""
+    pack = Path(data_dir) / "packs" / (family + "-" + variant).lower()
+    real = [p for p in Path(model_dir).glob("*.gguf") if p.is_file() and not p.is_symlink()]
+    if not pack.exists() or not real:
+        return
+    source = max(real, key=lambda p: p.stat().st_size)
+    try:
+        (pack / ".strata-source.json").write_text(
+            json.dumps(_source_identity(source), indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        log("Could not write the pack source marker: " + str(exc))
+
+
+def _launch_args(family: str, variant: str, context: str, vision: str, gpu_list: str,
+                 data_dir: Path, *, access: str, port: int, kv: str | None,
+                 api_key_env: str | None, extra: list[str] | None) -> list[str]:
+    args = ["strata", "launch", "--family", family, "--model", variant,
+            *_model_source_args(data_dir, family, variant),
+            "--context", context, "--vision", vision,
+            "--mtp", "off", "--tune", "skip",
+            "--access", access, "--port", str(port)]
+    if kv:
+        args += ["--kv", kv]
+    if api_key_env:
+        args += ["--api-key-env", api_key_env]
+    for item in extra or []:
+        args += ["--set", item]
+    args += ["--gpu", gpu_list]
+    return args
 
 
 def run_plan(family: str, variant: str, context: str, vision: str,
-             gpu_list: str, data_dir: Path) -> str:
-    cmd = ["strata", "launch", "--plan", "--family", family, "--model", variant,
-           *_model_source_args(data_dir, family, variant), "--context", context, "--vision", vision,
-           "--mtp", "off", "--tune", "skip", "--access", "cloudflare",
-           "--port", "8080", "--gpu", gpu_list]
-    result = run_streaming(cmd, timeout=300, check=False,
+             gpu_list: str, data_dir: Path, *, access: str = "local",
+             port: int = 8080, kv: str | None = None, api_key_env: str | None = None,
+             extra: list[str] | None = None) -> str:
+    cmd = [*_launch_args(family, variant, context, vision, gpu_list, data_dir,
+                         access=access, port=port, kv=kv,
+                         api_key_env=api_key_env, extra=extra), "--plan"]
+    result = run_streaming(cmd, timeout=600, check=False,
                            heartbeat_interval=15, heartbeat_label="Strata launch plan",
                            progress_paths=[data_dir, STRATA_ROOT / "components"])
     output = result.stdout or ""
     if result.returncode:
-        raise RuntimeError("Strata plan failed. Choose a supported family/model variant.")
+        raise RuntimeError("Strata plan failed. Choose a supported family/model variant.\n"
+                           + output[-4000:])
+    if context.strip().lower() in ("128k", "131072"):
+        if not re.search(r"(?<!\d)(131072|128K)(?!\d)", output):
+            raise RuntimeError("The plan does not mention the required context 128K/131072; "
+                               "refusing to continue.")
     return output
 
 
 def launch_strata(family: str, variant: str, context: str, vision: str,
-                  gpu_list: str, data_dir: Path) -> str:
-    cmd = ["strata", "launch", "--family", family, "--model", variant,
-           *_model_source_args(data_dir, family, variant), "--context", context, "--vision", vision,
-           "--mtp", "off", "--tune", "skip", "--access", "cloudflare",
-           "--port", "8080", "--gpu", gpu_list, "--yes", "--no-tui"]
-    log("Launching Strata. First-time model/engine downloads may take a while.")
-    result = run_streaming(cmd, timeout=3600, check=False,
-                           heartbeat_interval=20, heartbeat_label="Strata model/engine launch",
+                  gpu_list: str, data_dir: Path, *, access: str = "local",
+                  port: int = 8080, kv: str | None = None, api_key_env: str | None = None,
+                  extra: list[str] | None = None, timeout: int = 21600) -> str:
+    cmd = [*_launch_args(family, variant, context, vision, gpu_list, data_dir,
+                         access=access, port=port, kv=kv,
+                         api_key_env=api_key_env, extra=extra), "--yes", "--no-tui"]
+    log("Launching Strata. First-time preparation (pack build, engine download) can take a long time.")
+    result = run_streaming(cmd, timeout=timeout, check=False,
+                           heartbeat_interval=30, heartbeat_label="Strata model/engine launch",
                            progress_paths=[data_dir, STRATA_ROOT / "components"])
     output = result.stdout or ""
     if result.returncode:
-        raise RuntimeError("Strata launch failed. Inspect the redacted output above.")
+        raise RuntimeError("Strata launch failed. Inspect the redacted output above.\n"
+                           + output[-4000:])
     return output
 
 
@@ -764,28 +1023,115 @@ def install_cloudflared_if_missing() -> None:
     run_command([str(CLOUDFLARED_BIN), "--version"], timeout=60)
 
 
-def _read_key() -> str:
+def _read_key(api_key_env: str | None = None) -> str:
+    """Return the API key without printing it.
+
+    With ``api_key_env`` the key comes from that environment variable (the worker's
+    shared gateway key, loaded from mounted secrets). Otherwise ask the installed
+    run config (``strata launch --show-key --model ...``) and fall back to the
+    classic ``sk-strata-`` launch key.
+    """
+    if api_key_env:
+        value = (os.environ.get(api_key_env) or "").strip()
+        if not value:
+            raise RuntimeError("Environment variable " + api_key_env + " is empty; cannot read the API key.")
+        register_secret(value)
+        return value
     result = subprocess.run(["strata", "launch", "--show-key"], text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            timeout=60, check=True)
-    match = re.search(r"sk-strata-[A-Za-z0-9._~-]+", result.stdout or "")
-    if not match:
-        raise RuntimeError("Could not safely identify the Strata API key.")
-    return match.group(0)
+                            timeout=60, check=False)
+    text = result.stdout or ""
+    match = re.search(r"sk-strata-[A-Za-z0-9._~-]+", text)
+    if match:
+        return match.group(0)
+    for line in text.splitlines():
+        line = line.strip()
+        if re.fullmatch(r"[A-Za-z0-9._~-]{24,}", line):
+            register_secret(line)
+            return line
+    raise RuntimeError("Could not safely identify the Strata API key.")
 
 
-def wait_health(timeout_seconds: int = 900) -> dict[str, Any]:
+def parse_props_context(props: Any) -> int:
+    """Strictly parse the context from a /props answer (no guessing, no fallback).
+
+    Accepts positive integers under the known keys only and refuses conflicts.
+    """
+    if not isinstance(props, dict):
+        raise ValueError("props is not a JSON object")
+    found: dict[str, int] = {}
+
+    def add(name: str, value: Any) -> None:
+        if value is None:
+            return
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError(name + " is not an integer: " + repr(value))
+        if value <= 0:
+            raise ValueError(name + " is not positive: " + repr(value))
+        found[name] = value
+
+    add("n_ctx", props.get("n_ctx"))
+    add("context_length", props.get("context_length"))
+    settings = props.get("default_generation_settings")
+    if settings is not None:
+        if not isinstance(settings, dict):
+            raise ValueError("default_generation_settings is not an object")
+        add("default_generation_settings.n_ctx", settings.get("n_ctx"))
+        add("default_generation_settings.context_length", settings.get("context_length"))
+    if not found:
+        raise ValueError("no context field present in /props")
+    values = set(found.values())
+    if len(values) > 1:
+        raise ValueError("conflicting context values: " + repr(found))
+    return values.pop()
+
+
+def wait_context_verified(timeout_seconds: int = 900, port: int = 8080,
+                          api_key_env: str | None = None) -> int:
+    """Wait for /props and assert it reports exactly the required context."""
+    import requests
+    key = _read_key(api_key_env)
+    headers = {"Authorization": "Bearer " + key}
+    deadline, last = time.time() + timeout_seconds, "no answer"
+    while time.time() < deadline:
+        try:
+            response = requests.get("http://127.0.0.1:" + str(port) + "/props",
+                                    headers=headers, timeout=10)
+            if response.ok:
+                observed = parse_props_context(response.json())
+                if observed != CONTEXT_TARGET:
+                    raise RuntimeError("Strata reports context " + repr(observed) +
+                                       " but " + str(CONTEXT_TARGET) + " is required; refusing to continue.")
+                log("Verified /props context: " + str(observed) + " tokens.")
+                return observed
+            last = "HTTP " + str(response.status_code)
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            last = str(exc)
+        time.sleep(5)
+    raise TimeoutError("Could not verify /props context; last result: " + last)
+
+
+def wait_health(timeout_seconds: int = 900, port: int = 8080,
+                require_context: int | None = None) -> dict[str, Any]:
     import requests
     deadline, last = time.time() + timeout_seconds, "no response"
     while time.time() < deadline:
         try:
-            response = requests.get("http://127.0.0.1:8080/health", timeout=5)
+            response = requests.get("http://127.0.0.1:" + str(port) + "/health", timeout=5)
             if response.ok:
                 body = response.json()
                 if body.get("loaded") is True:
                     if not body.get("api_key"):
                         raise RuntimeError("Strata has no API-key protection; refusing a public tunnel.")
-                    log("Strata health is OK; model=" + str(body.get("model")))
+                    if require_context is not None:
+                        reported = body.get("max_context")
+                        if reported is not None and int(reported) != int(require_context):
+                            raise RuntimeError("Strata /health reports max_context " + str(reported) +
+                                               " but " + str(require_context) + " is required.")
+                    log("Strata health is OK; model=" + str(body.get("model")) +
+                        "; max_context=" + str(body.get("max_context")))
                     return body
                 last = "model not loaded yet"
             else:
@@ -837,9 +1183,15 @@ def start_quick_tunnel(existing_url: str | None = None, log_path: Path | None = 
     raise RuntimeError("No trycloudflare.com URL appeared. Inspect " + str(log_path))
 
 
-def verify_public_endpoint(public_url: str, expected_model: str | None = None) -> dict[str, Any]:
+def verify_public_endpoint(public_url: str, expected_model: str | None = None,
+                           api_key_env: str | None = None, public: bool = True) -> dict[str, Any]:
+    """Verify auth enforcement, model listing and a short generation.
+
+    ``public`` may be False to test the local server directly (before opening a
+    public tunnel). The API key is never printed.
+    """
     import requests
-    base, key = public_url.rstrip("/"), _read_key()
+    base, key = public_url.rstrip("/"), _read_key(api_key_env)
     unauth = requests.get(base + "/v1/models", timeout=20)
     if unauth.status_code not in (401, 403):
         raise RuntimeError("Unauthenticated /v1/models returned HTTP " + str(unauth.status_code) +
@@ -854,12 +1206,16 @@ def verify_public_endpoint(public_url: str, expected_model: str | None = None) -
     model_id = expected_model if expected_model in available else (available[0] if available else expected_model)
     if not model_id:
         raise RuntimeError("Strata did not advertise a model ID from /v1/models.")
+    if expected_model and expected_model not in available:
+        raise RuntimeError("Required model id " + expected_model + " is not advertised; present: " +
+                           ", ".join(str(x) for x in available))
     log("Unauthenticated request rejected with HTTP " + str(unauth.status_code) + ".")
+    log("Authenticated /v1/models advertises: " + ", ".join(str(x) for x in available) + ".")
     log("Sending short authenticated generation test…")
     chat = requests.post(
         base + "/v1/chat/completions", headers={**headers, "Content-Type": "application/json"},
         json={"model": model_id, "messages": [{"role": "user", "content": "Reply with exactly: Strata connection working."}],
-              "max_tokens": 32, "reasoning_effort": "none", "stream": False},
+              "max_tokens": 32, "temperature": 0.0, "reasoning_effort": "none", "stream": False},
         timeout=240,
     )
     if not chat.ok:
@@ -869,11 +1225,198 @@ def verify_public_endpoint(public_url: str, expected_model: str | None = None) -
     answer = choices[0].get("message", {}).get("content", "") if choices else ""
     if isinstance(answer, list):
         answer = "".join(part.get("text", "") for part in answer if isinstance(part, dict))
+    if not str(answer).strip():
+        raise RuntimeError("Authenticated chat test returned no content.")
     print("Authenticated test response: " + str(answer))
     print("OpenCode base URL: " + base + "/v1")
-    print("API key was not printed. Retrieve it privately using: strata launch --show-key")
+    print("API key was not printed.")
     return {"model_id": model_id, "url": base, "unauthenticated_status": unauth.status_code,
-            "authenticated_status": chat.status_code}
+            "authenticated_status": chat.status_code, "available_models": available}
+
+
+def verify_streaming(base_url: str, model_id: str, api_key_env: str | None = None,
+                     timeout: int = 300) -> dict[str, Any]:
+    """Check Server-Sent Events streaming returns deltas and a DONE or finish marker."""
+    import requests
+    base, key = base_url.rstrip("/"), _read_key(api_key_env)
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    payload = {"model": model_id, "messages": [{"role": "user", "content": "Count from 1 to 3."}],
+               "max_tokens": 32, "temperature": 0.0, "reasoning_effort": "none", "stream": True}
+    deltas: list[str] = []
+    done = False
+    with requests.post(base + "/v1/chat/completions", headers=headers, json=payload,
+                       stream=True, timeout=timeout) as response:
+        if not response.ok:
+            raise RuntimeError("Streaming request failed: HTTP " + str(response.status_code) + ": " +
+                               redact(response.text[:800]))
+        for raw in response.iter_lines(decode_unicode=True):
+            if not raw:
+                continue
+            line = raw.strip()
+            if not line.startswith("data:"):
+                continue
+            chunk = line[5:].strip()
+            if chunk == "[DONE]":
+                done = True
+                break
+            try:
+                event = json.loads(chunk)
+            except ValueError:
+                continue
+            for choice in event.get("choices", []) or []:
+                delta = choice.get("delta") or choice.get("message") or {}
+                piece = delta.get("content")
+                if isinstance(piece, str) and piece:
+                    deltas.append(piece)
+    text = "".join(deltas)
+    if not deltas or not text.strip():
+        raise RuntimeError("Streaming returned no content deltas.")
+    log("Streaming test: " + str(len(deltas)) + " delta(s); DONE marker: " + str(done) +
+        "; text: " + text[:80].replace("\n", " "))
+    return {"deltas": len(deltas), "done": done, "text": text[:200]}
+
+
+def verify_long_context(base_url: str, model_id: str, api_key_env: str | None = None,
+                        required_prompt_tokens: int | None = None,
+                        timeout: int = 1800) -> dict[str, Any]:
+    """Send a prompt larger than 64K tokens and confirm prompt_tokens proves it.
+
+    Builds the prompt from numbered filler lines so tokenization is predictable;
+    the check is on the reported ``prompt_tokens`` (>= required), not on words.
+    """
+    import requests
+    base, key = base_url.rstrip("/"), _read_key(api_key_env)
+    required = int(required_prompt_tokens or (CONTEXT_TARGET * 0.55))
+    # Roughly 4 characters per token; overshoot so the reported count clears the bar.
+    target_chars = int(required * 4.6)
+    lines: list[str] = []
+    size = 0
+    i = 0
+    sentence = "The quick brown fox jumps over the lazy dog while the archive counts records. "
+    while size < target_chars:
+        i += 1
+        line = (str(i) + ". " + sentence * 3).strip() + "\n"
+        lines.append(line)
+        size += len(line)
+    prompt = ("Here is a long log. Read it fully, then reply with the single word READY.\n\n"
+              + "".join(lines) + "\nEnd of log. Reply: READY")
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
+    payload = {"model": model_id, "messages": [{"role": "user", "content": prompt}],
+               "max_tokens": 16, "temperature": 0.0, "reasoning_effort": "none", "stream": False}
+    started = time.time()
+    response = requests.post(base + "/v1/chat/completions", headers=headers, json=payload,
+                             timeout=timeout)
+    elapsed = time.time() - started
+    if not response.ok:
+        raise RuntimeError("Long-context request failed: HTTP " + str(response.status_code) + ": " +
+                           redact(response.text[:1200]))
+    body = response.json()
+    usage = body.get("usage") or {}
+    prompt_tokens = int(usage.get("prompt_tokens") or 0)
+    choices = body.get("choices") or []
+    content = ""
+    if choices:
+        message = choices[0].get("message") or {}
+        value = message.get("content")
+        content = value if isinstance(value, str) else ""
+    if prompt_tokens < required:
+        raise RuntimeError("Long-context prompt only reported " + str(prompt_tokens) +
+                           " tokens; needed at least " + str(required) + ".")
+    log("Long-context test: prompt_tokens=" + str(prompt_tokens) + " (required >= " +
+        str(required) + "), %.1fs, content=%r" % (elapsed, content[:60]))
+    return {"prompt_tokens": prompt_tokens, "required": required,
+            "elapsed_s": round(elapsed, 1), "content": content[:200]}
+
+
+def start_named_tunnel(secrets_dir: Path, log_path: Path | None = None,
+                       expected_hostname: str = "qwen-worker.screenshare.bond",
+                       health_timeout: int = 300) -> dict[str, Any]:
+    """Start the existing named Cloudflare tunnel from mounted private secrets.
+
+    Rewrites the ``credentials-file:`` line of ``cloudflared.yml`` to the mounted
+    credentials file and writes the runtime config under /tmp with mode 0600.
+    Never prints credential contents. No DNS changes.
+    """
+    import requests
+    secrets_dir = Path(secrets_dir)
+    config_src = secrets_dir / "cloudflared.yml"
+    credentials = secrets_dir / "tunnel-credentials.json"
+    if not config_src.is_file() or not credentials.is_file():
+        raise RuntimeError("Tunnel config/credentials missing in " + str(secrets_dir))
+    text = config_src.read_text(encoding="utf-8")
+    rewritten, count = re.subn(r"(?m)^\s*credentials-file:.*$",
+                               "credentials-file: " + str(credentials.resolve()), text)
+    if count == 0:
+        rewritten = text.rstrip("\n") + "\ncredentials-file: " + str(credentials.resolve()) + "\n"
+    runtime_cfg = Path("/tmp/cloudflared-runtime.yml")
+    runtime_cfg.write_text(rewritten, encoding="utf-8")
+    runtime_cfg.chmod(0o600)
+    raw = credentials.read_text(encoding="utf-8", errors="replace")
+    register_secret(raw)
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            for value in parsed.values():
+                register_secret(str(value))
+    except ValueError:
+        pass
+    install_cloudflared_if_missing()
+    log_path = log_path or (WORKING / "cloudflared-named.log")
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def healthy() -> bool:
+        try:
+            r = requests.get("https://" + expected_hostname + "/health", timeout=10)
+            return r.status_code == 200
+        except Exception:
+            return False
+
+    if healthy():
+        log("Named tunnel hostname is already healthy: " + expected_hostname)
+        return {"hostname": expected_hostname, "started": False}
+
+    output = log_path.open("w", encoding="utf-8")
+    process = subprocess.Popen(
+        [str(CLOUDFLARED_BIN), "tunnel", "--no-autoupdate", "--config", str(runtime_cfg), "run"],
+        stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+        start_new_session=True, text=True,
+    )
+    deadline = time.time() + health_timeout
+    while time.time() < deadline:
+        time.sleep(3)
+        if process.poll() is not None:
+            tail = redact(log_path.read_text(encoding="utf-8", errors="replace")[-2000:])
+            raise RuntimeError("cloudflared exited early; log tail: " + tail)
+        if healthy():
+            log("Named tunnel is up: https://" + expected_hostname)
+            return {"hostname": expected_hostname, "started": True, "pid": process.pid}
+    raise RuntimeError("Named tunnel did not become healthy at https://" + expected_hostname)
+
+
+def low_ram_pack_precheck(data_dir: Path, family: str, variant: str,
+                          free_bytes_needed: int | None = None) -> dict[str, Any]:
+    """Log disk/RAM state and whether the low-RAM experts pack already exists."""
+    pack = Path(data_dir) / "packs" / (family + "-" + variant).lower()
+    usage = shutil.disk_usage(Path(data_dir))
+    mem_total = None
+    try:
+        mem_total = int(Path("/proc/meminfo").read_text().split()[1]) * 1024
+    except Exception:
+        pass
+    state = {
+        "pack_dir": str(pack),
+        "pack_built": (pack / "experts.bin").exists() and (pack / "index.txt").exists(),
+        "native_experts": (pack / "native_experts.txt").exists(),
+        "tokenizer": (pack / "tokenizer" / "vocab.json").exists(),
+        "free_gib": round(usage.free / 1024 ** 3, 1),
+        "total_gib": round(usage.total / 1024 ** 3, 1),
+        "ram_gib": round(mem_total / 1024 ** 3, 1) if mem_total else None,
+    }
+    log("Pack state: " + json.dumps(state))
+    if free_bytes_needed and usage.free < free_bytes_needed:
+        raise RuntimeError("Only %.1f GiB free at %s; need %.1f GiB." %
+                           (usage.free / 1024 ** 3, data_dir, free_bytes_needed / 1024 ** 3))
+    return state
 
 
 def _sha256(path: Path) -> str:
@@ -973,7 +1516,7 @@ def upload_model_cache(data_dir: Path, username: str, slug: str, family: str, va
     allowed_roots = {"models", "packs", "mtp"}
     files = sorted(
         p for p in data_dir.rglob("*")
-        if p.is_file() and not p.name.endswith(".part")
+        if p.is_file() and not p.is_symlink() and not p.name.endswith(".part")
         and p.relative_to(data_dir).parts and p.relative_to(data_dir).parts[0] in allowed_roots
     )
     if not files:
@@ -1048,7 +1591,8 @@ def upload_runtime_cache(username: str, slug: str, env: dict[str, str], force: b
 
 
 def opencode_config_snippet(public_url: str, model_id: str,
-                            provider_package: str = "@opencode/ai/providers/openai-compatible") -> str:
+                            provider_package: str = "@opencode/ai/providers/openai-compatible",
+                            context_limit: int = 131072, output_limit: int = 32768) -> str:
     provider = {
         "name": "Strata Kaggle", "package": provider_package,
         "settings": {"baseURL": public_url.rstrip("/") + "/v1",
@@ -1058,6 +1602,6 @@ def opencode_config_snippet(public_url: str, model_id: str,
         "models": {model_id: {"name": model_id, "modelID": model_id,
                               "reasoningEffort": "none",
                               "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
-                              "limit": {"context": 32768, "output": 8192}}},
+                              "limit": {"context": int(context_limit), "output": int(output_limit)}}},
     }
     return json.dumps({"strata": provider}, indent=2)
