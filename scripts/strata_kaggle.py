@@ -336,16 +336,29 @@ def default_gpu_list() -> str:
 
 
 def find_attached_dataset(owner: str, slug: str, marker: str | None = None) -> Path | None:
-    exact = INPUT_ROOT / owner / slug
-    if exact.is_dir() and (marker is None or (exact / marker).is_file()):
-        return exact
-    if not INPUT_ROOT.exists():
-        return None
+    """Locate a dataset attached to the kernel, across Kaggle mount layouts.
+
+    Newer kernels mount datasets under ``/kaggle/input/<owner>/<slug>`` or
+    ``/kaggle/input/datasets/<owner>/<slug>``; some mounts flatten to
+    ``/kaggle/input/<slug>``. All are searched, preferring the explicit owner.
+    """
+    bases = [INPUT_ROOT, Path("/kaggle/input")]
+    for base in bases:
+        for candidate in (base / owner / slug, base / slug, base / "datasets" / owner / slug):
+            if candidate.is_dir() and (marker is None or (candidate / marker).is_file()):
+                return candidate
     marker_name = marker or "dataset-metadata.json"
-    for candidate in INPUT_ROOT.rglob(marker_name):
-        parent = candidate.parent
-        if parent.name == slug and (parent.parent.name == owner or owner in parent.parts):
-            return parent
+    for base in bases:
+        if not base.exists():
+            continue
+        try:
+            candidates = list(base.rglob(marker_name))
+        except OSError:
+            continue
+        for candidate in candidates:
+            parent = candidate.parent
+            if parent.name == slug and (parent.parent.name == owner or owner in parent.parts):
+                return parent
     return None
 
 
