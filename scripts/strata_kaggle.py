@@ -570,11 +570,20 @@ def install_strata_if_missing(version: str | None = None) -> None:
         run_command(["strata", "--version"], timeout=60)
         return
     installer = Path("/tmp/strata-install.sh")
-    url = ("https://github.com/Niko1221/Strata/releases/download/" + version + "/install.sh"
-           if version else "https://github.com/Niko1221/Strata/releases/latest/download/install.sh")
+    base = ("https://github.com/Niko1221/Strata/releases/download/" + version
+            if version else "https://github.com/Niko1221/Strata/releases/latest/download")
+    url = base + "/install.sh"
     run_command(["curl", "-fsSL", url, "-o", str(installer)], timeout=180)
-    run_command(["sh", str(installer)], timeout=1200)
+    env = os.environ.copy()
+    if version:
+        # install.sh defaults its FEED to releases/latest; pin it so the requested
+        # release (and its signed engine feed) is what actually gets installed.
+        env["STRATA_FEED"] = base
+        env["STRATA_UPDATE_FEED"] = base + "/strata-feed.json"
+    run_command(["sh", str(installer)], timeout=1800, env=env)
     os.environ["PATH"] = "/root/.local/bin:" + os.environ.get("PATH", "")
+    if version:
+        os.environ["STRATA_UPDATE_FEED"] = base + "/strata-feed.json"
     if not shutil.which("strata"):
         raise RuntimeError("Strata installer completed but the command is not on PATH.")
     run_command(["strata", "--version"], timeout=60)

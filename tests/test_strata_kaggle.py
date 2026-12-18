@@ -432,5 +432,26 @@ class StrataKaggleTests(unittest.TestCase):
             self.assertTrue(pack.exists())
 
 
+    def test_install_strata_pins_feed_when_version_given(self):
+        import scripts.strata_kaggle as sk
+        calls = []
+        class Result:
+            returncode = 0
+            stdout = "strata 0.2.33\n"
+        with tempfile.TemporaryDirectory() as td:
+            def fake_run(cmd, **kwargs):
+                calls.append((cmd, kwargs.get("env")))
+                return Result()
+            def fake_which(name):
+                return "/root/.local/bin/strata" if any(c[0][0] in ("sh",) for c in calls) else None
+            with patch.object(sk, "run_command", fake_run), patch.object(sk.shutil, "which", fake_which):
+                sk.install_strata_if_missing(version="v0.2.33")
+        sh_calls = [c for c in calls if c[0][0] == "sh"]
+        self.assertTrue(sh_calls)
+        env = sh_calls[0][1]
+        self.assertEqual(env["STRATA_FEED"], "https://github.com/Niko1221/Strata/releases/download/v0.2.33")
+        self.assertEqual(env["STRATA_UPDATE_FEED"], "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-feed.json")
+
+
 if __name__ == "__main__":
     unittest.main()
