@@ -452,6 +452,46 @@ class StrataKaggleTests(unittest.TestCase):
         self.assertEqual(env["STRATA_FEED"], "https://github.com/Niko1221/Strata/releases/download/v0.2.33")
         self.assertEqual(env["STRATA_UPDATE_FEED"], "https://github.com/Niko1221/Strata/releases/download/v0.2.33/strata-feed.json")
 
+    def test_verify_long_context_calibrates_and_retries_when_short(self):
+        import scripts.strata_kaggle as sk
+        key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        os.environ["TEST_STRATA_KEY"] = key
+        try:
+            class FakeResponse:
+                status_code = 200
+                ok = True
+                text = ""
+                def __init__(self, payload):
+                    self._payload = payload
+                def json(self):
+                    return self._payload
+
+            posts = []
+            def fake_post(url, **kwargs):
+                payload = kwargs["json"]
+                chars = len(payload["messages"][0]["content"])
+                posts.append((chars, payload.get("max_tokens")))
+                if len(posts) == 1:  # calibration
+                    return FakeResponse({"usage": {"prompt_tokens": int(chars / 6.0)}})
+                if len(posts) == 2:  # deliberately short measurement
+                    return FakeResponse({"usage": {"prompt_tokens": 69000},
+                                         "choices": [{"message": {"content": "READY"}}]})
+                return FakeResponse({"usage": {"prompt_tokens": 71001},
+                                     "choices": [{"message": {"content": "READY"}}]})
+
+            out = io.StringIO()
+            with patch("requests.post", fake_post):
+                with contextlib.redirect_stdout(out):
+                    result = sk.verify_long_context("https://example.test", "qwen3.8-27b",
+                                                    api_key_env="TEST_STRATA_KEY",
+                                                    required_prompt_tokens=70000, timeout=60)
+            self.assertEqual(result["prompt_tokens"], 71001)
+            self.assertEqual(len(posts), 3)
+            self.assertGreater(posts[2][0], posts[1][0])
+            self.assertNotIn(key, out.getvalue())
+        finally:
+            os.environ.pop("TEST_STRATA_KEY", None)
+
 
 if __name__ == "__main__":
     unittest.main()

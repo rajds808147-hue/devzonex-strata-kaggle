@@ -1303,38 +1303,75 @@ def verify_long_context(base_url: str, model_id: str, api_key_env: str | None = 
                         timeout: int = 1800) -> dict[str, Any]:
     """Send a prompt larger than 64K tokens and confirm prompt_tokens proves it.
 
-    Builds the prompt from numbered filler lines so tokenization is predictable;
-    the check is on the reported ``prompt_tokens`` (>= required), not on words.
+    Builds the prompt from numbered filler lines, calibrates the actual token
+    density with one tiny request (the reported ``prompt_tokens`` includes
+    server-side chat template overhead), then expands and retries once if the
+    first measured prompt still falls short. The check is on the reported
+    ``prompt_tokens`` (>= required), not on estimated characters.
     """
     import requests
     base, key = base_url.rstrip("/"), _read_key(api_key_env)
     required = int(required_prompt_tokens or (CONTEXT_TARGET * 0.55))
-    # Roughly 4 characters per token; overshoot so the reported count clears the bar.
-    target_chars = int(required * 4.6)
-    lines: list[str] = []
-    size = 0
-    i = 0
     sentence = "The quick brown fox jumps over the lazy dog while the archive counts records. "
-    while size < target_chars:
-        i += 1
-        line = (str(i) + ". " + sentence * 3).strip() + "\n"
-        lines.append(line)
-        size += len(line)
-    prompt = ("Here is a long log. Read it fully, then reply with the single word READY.\n\n"
-              + "".join(lines) + "\nEnd of log. Reply: READY")
+    prefix = "Here is a long log. Read it fully, then reply with the single word READY.\n\n"
+    suffix = "\nEnd of log. Reply: READY"
     headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
-    payload = {"model": model_id, "messages": [{"role": "user", "content": prompt}],
-               "max_tokens": 16, "temperature": 0.0, "reasoning_effort": "none", "stream": False}
+
+    def make_prompt(chars_target: int) -> str:
+        lines: list[str] = []
+        size = 0
+        i = 0
+        while size < chars_target:
+            i += 1
+            line = (str(i) + ". " + sentence * 3).strip() + "\n"
+            lines.append(line)
+            size += len(line)
+        return prefix + "".join(lines) + suffix
+
+    def usage_tokens(body: dict[str, Any]) -> int:
+        usage = body.get("usage") or {}
+        return int(usage.get("prompt_tokens") or 0)
+
+    def post(prompt: str, max_tokens: int, request_timeout: int) -> dict[str, Any]:
+        payload = {"model": model_id, "messages": [{"role": "user", "content": prompt}],
+                   "max_tokens": max_tokens, "temperature": 0.0,
+                   "reasoning_effort": "none", "stream": False}
+        response = requests.post(base + "/v1/chat/completions", headers=headers, json=payload,
+                                 timeout=request_timeout)
+        if not response.ok:
+            raise RuntimeError("Long-context request failed: HTTP " + str(response.status_code) + ": " +
+                               redact(response.text[:1200]))
+        return response.json()
+
+    # Measure the real tokenizer density on a small sample of the same filler.
+    tokens_per_char = 1.0 / 6.5
+    try:
+        sample = make_prompt(6000)
+        sample_tokens = usage_tokens(post(sample, 1, 120))
+        if sample_tokens > 0:
+            tokens_per_char = sample_tokens / len(sample)
+            log("Long-context calibration: " + str(sample_tokens) + " tokens for " +
+                str(len(sample)) + " chars (" + f"{1.0 / tokens_per_char:.2f}" + " chars/token).")
+    except Exception as exc:
+        log("Long-context calibration skipped (" + str(exc)[:120] + "); using a conservative estimate.")
+
+    chars_target = max(int(required * 1.06 / tokens_per_char), required * 2)
     started = time.time()
-    response = requests.post(base + "/v1/chat/completions", headers=headers, json=payload,
-                             timeout=timeout)
+    prompt_tokens = 0
+    body: dict[str, Any] = {}
+    prompt = ""
+    for attempt in range(2):
+        prompt = make_prompt(chars_target)
+        body = post(prompt, 16, timeout)
+        prompt_tokens = usage_tokens(body)
+        if prompt_tokens >= required:
+            break
+        log("Long-context prompt measured " + str(prompt_tokens) + " tokens (< " + str(required) +
+            "); expanding prompt and retrying.")
+        measured = max(prompt_tokens, 1) / max(len(prompt), 1)
+        chars_target = max(int(chars_target * (required * 1.06 / max(prompt_tokens, 1))), chars_target + 1024)
+        tokens_per_char = measured
     elapsed = time.time() - started
-    if not response.ok:
-        raise RuntimeError("Long-context request failed: HTTP " + str(response.status_code) + ": " +
-                           redact(response.text[:1200]))
-    body = response.json()
-    usage = body.get("usage") or {}
-    prompt_tokens = int(usage.get("prompt_tokens") or 0)
     choices = body.get("choices") or []
     content = ""
     if choices:
